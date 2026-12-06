@@ -15,6 +15,21 @@ comp_ml_project/
 ```
 
 
+## Run the dashboard
+
+If you already have the repo, update it and start the dashboard:
+
+```bash
+cd MLproject
+git pull
+cd dashboard
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+It opens at http://localhost:8501. See [`dashboard/README.md`](dashboard/README.md) for more detail.
+
+
 ## Large files are not in this repo
 
 GitHub refuses files over 100 MB, so six files are shared separately —
