@@ -13,9 +13,13 @@ RANDOM_STATE = 42
 # Target
 # ----------------------------------------------------------------------------
 TARGET = "release_label"        # text label used in charts
-TARGET_BINARY = "release_binary"  # 1 = Released, 0 = Not Released (used by models)
+TARGET_BINARY = "us_theatrical_within_2yrs"  # 1 = U.S. theatrical release within 2 years of the first festival
 POSITIVE = "Released"
 NEGATIVE = "Not Released"
+TARGET_TEXT = "U.S. theatrical release within 2 years of the film's first festival"
+MODEL_DIR = ROOT / "data" / "models"
+PATH_DATA = ROOT / "data" / "path_features.csv"
+BOX_OFFICE_PATH = ROOT / "data" / "box_office.csv"
 
 # ----------------------------------------------------------------------------
 # Model predictors (shared by Logistic Regression and KNN)
@@ -43,29 +47,10 @@ EXCLUDED_FROM_MODELS = {
 }
 
 # ----------------------------------------------------------------------------
-# Derived column: festival_group (the CSV has no such column)
-# It buckets each film's *first* festival (column `fest40`) into 4 groups.
-# Edit the lists below to change the grouping.
-# ----------------------------------------------------------------------------
-FESTIVAL_GROUPS = {
-    "Cannes / Venice / Berlin": [
-        "Cannes Film Festival", "Venice Film Festival",
-        "Berlin International Film Festival", "Directors' Fortnight",
-    ],
-    "North American showcase": [
-        "Sundance Film Festival", "Toronto International Film Festival",
-        "Telluride Film Festival", "New York Film Festival",
-        "South by Southwest Film Festival", "Tribeca Festival",
-        "Austin Film Festival", "Montreal World Film Festival",
-    ],
-}
-GROUP_OTHER_TOP40 = "Other top-40 festival"
-GROUP_OTHER = "Other / smaller festival"
-
-# ----------------------------------------------------------------------------
 # Styling
 # ----------------------------------------------------------------------------
 COLORS = {POSITIVE: "#1B998B", NEGATIVE: "#E4572E"}
+MODEL_COLORS = {"Logistic Regression": "#1B998B", "KNN": "#3A6EA5"}
 PLOTLY_TEMPLATE = "plotly_white"
 
 FEATURE_LABELS = {
@@ -80,30 +65,33 @@ FEATURE_LABELS = {
     "premiere_year": "Premiere year",
     "is_us_production": "U.S. production (0/1)",
     "is_documentary": "Documentary (0/1)",
+    "worldwide_gross": "Worldwide gross (USD)",
 }
 
 # ----------------------------------------------------------------------------
-# K-Means: features allowed for clustering. Outcome variables (release label,
-# box office, reviews/votes, awards, release dates) are deliberately absent.
+# K-Means: release-path archetypes (kmeans_archetypes.ipynb). Films with a U.S.
+# theatrical date on or before 2026-10-01, described by HOW they reached the market.
 # ----------------------------------------------------------------------------
-CLUSTER_CANDIDATES = [
-    "n_festivals", "n_countries", "runtime_tmdb", "n_genres",
-    "n_directors", "n_writers", "n_producers",
-    "premiere_year", "is_english", "is_us_production", "is_documentary",
-]
-CLUSTER_DEFAULTS = ["n_festivals", "n_countries", "runtime_tmdb", "n_producers"]
-
-# (phrase when HIGH, phrase when LOW) used to name clusters automatically
+CLUSTER_CANDIDATES = ["log_n_countries", "log_days_first_to_us", "home_before_us", "festival_first",
+                      "digital_first_us", "has_us_digital_date"]
+CLUSTER_DEFAULTS = list(CLUSTER_CANDIDATES)
+CLUSTER_K_DEFAULT = 5
+CLUSTER_SEED = 0
+PATH_LABELS = {
+    "log_n_countries": "Countries released in (log)",
+    "log_days_first_to_us": "Days from first release to U.S. (log)",
+    "home_before_us": "Home market before U.S. (0/1)",
+    "festival_first": "Festival premiere first (0/1)",
+    "digital_first_us": "U.S. digital before theaters (0/1)",
+    "has_us_digital_date": "Has a U.S. digital date (0/1)",
+}
+# (phrase when HIGH, phrase when LOW)
 CLUSTER_PHRASES = {
-    "n_festivals": ("Heavy festival circuit", "Light festival circuit"),
-    "n_countries": ("Multi-country co-productions", "Single-country productions"),
-    "runtime_tmdb": ("Long runtime", "Short runtime"),
-    "n_genres": ("Genre-blending", "Single-genre"),
-    "n_directors": ("Multi-director", "Few directors"),
-    "n_writers": ("Large writing teams", "Small writing teams"),
-    "n_producers": ("Large producer teams", "Lean producer teams"),
-    "premiere_year": ("Recent premieres", "Older premieres"),
-    "is_english": ("English-language", "Non-English"),
-    "is_us_production": ("U.S. productions", "Non-U.S. productions"),
-    "is_documentary": ("Documentaries", "Non-documentaries"),
+    "log_n_countries": ("released in many countries", "released in few countries"),
+    "log_days_first_to_us": ("reached the U.S. long after their first release",
+                             "reached the U.S. at or near their first release"),
+    "home_before_us": ("opened in their home market before the U.S.", "opened in the U.S. first"),
+    "festival_first": ("premiered at a festival", "had no festival premiere"),
+    "digital_first_us": ("came out on U.S. digital before theaters", "played U.S. theaters before digital"),
+    "has_us_digital_date": ("have a recorded U.S. digital release", "have no recorded U.S. digital release"),
 }
