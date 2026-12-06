@@ -8,3 +8,5 @@ data/csv/events.csv
 data/csv/awards_reset_*.csv
 __pycache__/
 .DS_Store
+.venv/
+.streamlit/secrets.toml

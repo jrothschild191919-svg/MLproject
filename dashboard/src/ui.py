@@ -9,6 +9,8 @@ _chart_counter = {"n": 0}
 _PLOTLY_HAS_WIDTH = "width" in inspect.signature(st.plotly_chart).parameters
 _DATAFRAME_HAS_WIDTH = "width" in inspect.signature(st.dataframe).parameters
 
+TEAM = ["Jaden Rothschild", "Jonathan Sutkus", "Rowan Rosenblum", "Aryan Thodupunuri", "Cameron Barlow"]
+
 
 def reset_chart_counter():
     """Call once at the top of every script run so chart keys stay stable."""
@@ -16,7 +18,6 @@ def reset_chart_counter():
 
 
 def show_chart(fig):
-    """Display a Plotly figure full-width (works on old and new Streamlit)."""
     _chart_counter["n"] += 1
     key = f"chart_{_chart_counter['n']}"
     if _PLOTLY_HAS_WIDTH:
@@ -32,40 +33,67 @@ def show_table(df, **kwargs):
         st.dataframe(df, use_container_width=True, hide_index=True, **kwargs)
 
 
-def pct(x, digits=1):
-    return f"{x:.{digits}%}"
+HELP = {
+    "Balanced accuracy": "Average of the recall on each class, so the larger 'not released' class "
+                         "cannot dominate. 0.50 = guessing.",
+    "Precision": "Of the films predicted to be released, the share that really were.",
+    "Recall": "Of the films that really were released, the share the model found.",
+    "F1": "Harmonic mean of precision and recall.",
+    "ROC AUC": "Chance that a random released film is scored above a random unreleased one. "
+               "Does NOT depend on the threshold.",
+    "PR AUC": "Average precision across all recall levels; the project's main selection metric "
+              "because releases are the minority class. Does NOT depend on the threshold.",
+    "Accuracy": "Share of all films classified correctly (misleading when classes are imbalanced).",
+}
 
 
-def metric_cards(metrics, baseline=None):
-    """Six metric cards. If `baseline` (metrics at the default threshold) is
-    given, threshold-dependent cards show the change versus that baseline."""
-    cols = st.columns(6)
-    fixed = [("Log loss", "{:.3f}"), ("ROC AUC", "{:.3f}")]
-    moving = [("Balanced accuracy", "{:.1%}"), ("Precision", "{:.1%}"),
-              ("Recall", "{:.1%}"), ("F1", "{:.1%}")]
-    cols[0].metric("Log loss", fixed[0][1].format(metrics["Log loss"]),
-                   help="Lower is better. Uses the predicted probabilities, "
-                        "so it does NOT change with the threshold.")
-    cols[1].metric("ROC AUC", fixed[1][1].format(metrics["ROC AUC"]),
-                   help="Ability to rank released films above unreleased ones. "
-                        "Does NOT change with the threshold.")
-    for col, (name, fmt) in zip(cols[2:], moving):
+PERCENT_METRICS = {"Accuracy", "Balanced accuracy", "Precision", "Recall", "F1"}
+
+
+def fmt_metric(name, value):
+    """Threshold-based scores as percentages (as on the slides); ROC/PR AUC and log loss as decimals."""
+    return f"{value:.1%}" if name in PERCENT_METRICS else f"{value:.2f}"
+
+
+def metric_cards(metrics, names, baseline=None):
+    """One card per metric. If `baseline` is given, threshold-dependent cards show
+    the change versus it (in points)."""
+    cols = st.columns(len(names))
+    for col, name in zip(cols, names):
         delta = None
-        if baseline is not None and abs(metrics[name] - baseline[name]) >= 0.0005:
-            delta = f"{(metrics[name] - baseline[name]) * 100:+.1f} pts vs default"
-        col.metric(name, fmt.format(metrics[name]), delta=delta)
+        if baseline is not None and name in baseline and abs(metrics[name] - baseline[name]) >= 0.0005:
+            diff = metrics[name] - baseline[name]
+            delta = (f"{diff * 100:+.1f} pts" if name in PERCENT_METRICS else f"{diff:+.2f}") + " vs. chosen"
+        col.metric(name, fmt_metric(name, metrics[name]), delta=delta, help=HELP.get(name))
 
 
-def tradeoff_message(metrics, threshold):
-    """Plain-English summary of what the current threshold is doing."""
+def tradeoff_message(metrics, threshold, set_name):
     tn, fp, fn, tp = metrics["confusion_matrix"].ravel()
-    flagged = tp + fp
     return (
-        f"At a threshold of **{threshold:.2f}**, the model flags **{flagged:,}** validation films "
-        f"as likely **{POSITIVE}**. It finds **{tp:,} of {tp + fn:,}** films that really were released "
-        f"(recall {metrics['Recall']:.1%}), but **{fp:,}** flagged films were *not* released "
+        f"At a threshold of **{threshold:.2f}**, the model flags **{tp + fp:,}** {set_name} films as likely "
+        f"**{POSITIVE}**. It finds **{tp:,} of {tp + fn:,}** films that really were released within two "
+        f"years (recall {metrics['Recall']:.1%}), and **{fp:,}** flagged films were not "
         f"(precision {metrics['Precision']:.1%}).\n\n"
-        "**The trade-off:** a *lower* threshold flags more films, so you catch more real releases "
-        "(higher recall) but also raise more false alarms (lower precision). A *higher* threshold "
-        "flags fewer, more confident films (higher precision) but misses more real releases."
+        "**The trade-off:** a lower threshold flags more films, catching more real releases (higher recall) "
+        "but raising more false alarms (lower precision). A higher threshold does the opposite."
     )
+
+
+def rationale(items):
+    """A bordered box of 'why this setting' bullets: list of (setting, reason)."""
+    with st.container(border=True):
+        for setting, reason in items:
+            st.markdown(f"**{setting}:** {reason}")
+
+
+def inject_css():
+    st.markdown("""
+    <style>
+      div[data-testid="stMetric"] {
+          background: #F3F6F8; border-radius: 10px; padding: 10px 14px;
+          border: 1px solid #E3E8EC;
+      }
+      div[data-testid="stMetricLabel"] p { font-size: 0.85rem; color: #52606D; }
+      button[data-baseweb="tab"] p { font-size: 1rem; font-weight: 600; }
+      .block-container { padding-top: 2rem; }
+    </style>""", unsafe_allow_html=True)

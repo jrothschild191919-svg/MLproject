@@ -1,10 +1,26 @@
-"""Shared machine-learning helpers for Logistic Regression and KNN.
+"""Model definitions shared by the dashboard and scripts/build_models.py.
 
-No Streamlit code here. Key rules followed throughout:
-  * one stratified 60/20/20 split, used by both models;
-  * preprocessing lives INSIDE the scikit-learn Pipeline, so imputers, scalers
-    and encoders are fitted on the training rows only;
-  * models are scored on the validation set (the test set stays untouched).
+Everything here mirrors the project notebooks (and therefore the slide deck):
+
+Logistic regression (logistic_regression.ipynb)
+  * target  us_theatrical_within_2yrs
+  * sample  first festival in 2000-2024, US date not before the first festival (26,854 films)
+  * split   by first-festival year: train <= 2018, validation 2019-2020, test >= 2021
+  * features  film-only (48) or film + festival (88); n_festivals is EXCLUDED (lifetime
+              festival exposure is not known at prediction time)
+  * models  standard (C = 1e6), ridge (L2, lbfgs) and lasso (L1, saga), no class weights
+  * threshold  the F1-maximising threshold on the validation set
+  * selection  best validation PR-AUC -> film + festival, lasso, C = 1.0, threshold 0.39
+  * test     refit on train + validation, scored once on the test years
+
+KNN (knn_model.ipynb)
+  * target  us_theatrical_within_2yrs
+  * split   by premiere year: train 2000-2018, test 2019-2024
+  * features  88: the 9 film characteristics (incl. n_festivals) + genre, festival and
+              origin dummies, all standardized
+  * tuning  5-fold stratified CV on the training years, scored by balanced accuracy,
+            K in {1, 5, 15, 31, 61, 121} x {euclidean, manhattan} x {uniform, distance}
+  * selection  K = 5, euclidean, uniform (threshold 0.5, i.e. majority vote)
 """
 import re
 
@@ -15,131 +31,155 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
-    balanced_accuracy_score, confusion_matrix, f1_score, log_loss,
+    average_precision_score, balanced_accuracy_score, confusion_matrix, f1_score, log_loss,
     precision_score, recall_score, roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import StandardScaler
 
-from .config import (
-    CATEGORICAL_FEATURES, EXCLUDED_FROM_MODELS, MODEL_FEATURES, NUMERIC_FEATURES,
-    RANDOM_STATE, TARGET_BINARY,
-)
+from .config import TARGET_BINARY
 
-# Categories seen fewer than this many times in training are pooled into one
-# "rare" bucket (keeps the one-hot matrix small; avoids learning from noise).
-MIN_CATEGORY_COUNT = 30
+LR_SEED = 6021
+CV_SEED = 42
+
+# ----------------------------------------------------------------------------
+# Feature lists (column names come from full_data.csv)
+# ----------------------------------------------------------------------------
+LR_NUMERIC = ["runtime_tmdb", "premiere_year", "n_genres", "n_directors", "n_writers", "n_producers"]
+FILM_BINARY = ["is_documentary", "is_us_production", "is_english"]
+KNN_BASE = ["runtime_tmdb", "n_festivals", "n_genres", "n_directors", "n_writers", "n_producers",
+            "is_us_production", "is_english", "is_documentary"]
+
+
+def genre_cols(df):
+    return [c for c in df.columns if c.startswith("genre_")]
+
+
+def festival_cols(df):
+    return [c for c in df.columns if c.startswith("fest_") and c != "fest_lasso"]
+
+
+def origin_cols(df):
+    return [c for c in df.columns if c.startswith("origin_")
+            and c not in ("origin_first", "origin20", "origin_country")
+            and pd.api.types.is_numeric_dtype(df[c])]
+
+
+def lr_features(df, feature_set="film_plus_festival"):
+    film = LR_NUMERIC + FILM_BINARY + genre_cols(df) + origin_cols(df)
+    return film + festival_cols(df) if feature_set == "film_plus_festival" else film
+
+
+def knn_features(df):
+    return KNN_BASE + genre_cols(df) + festival_cols(df) + origin_cols(df)
+
+
+LEAKY = {"us_theatrical", "us_theatrical_within_2yrs", "first_theatrical", "first_theatrical_cc",
+         "us_digital", "earliest_any", "first_festival_date", "vote_count"}
+
+# ----------------------------------------------------------------------------
+# Splits
+# ----------------------------------------------------------------------------
+LR_SPLIT_TEXT = {"train": "Train (first festival 2000–2018)", "val": "Validation (2019–2020)",
+                 "test": "Test (2021–2024)"}
+KNN_SPLIT_TEXT = {"train": "Train (premiere 2000–2018)", "test": "Test (premiere 2019–2024)"}
+
+
+def lr_sample(df):
+    """The logistic-regression analytic sample (26,854 films)."""
+    ffd = pd.to_datetime(df["first_festival_date"], errors="coerce")
+    ust = pd.to_datetime(df["us_theatrical"], errors="coerce")
+    us_before_fest = ust.notna() & ffd.notna() & (ust < ffd)
+    year = ffd.dt.year
+    keep = ~us_before_fest & year.between(2000, 2024)
+    return df.loc[keep], year[keep]
+
+
+def lr_split_index(df):
+    sample, year = lr_sample(df)
+    return {"train": sample.index[year <= 2018],
+            "val": sample.index[year.between(2019, 2020)],
+            "test": sample.index[year >= 2021]}
+
+
+def knn_split_index(df):
+    return {"train": df.index[df["premiere_year"].between(2000, 2018)],
+            "test": df.index[df["premiere_year"].between(2019, 2024)]}
 
 
 # ----------------------------------------------------------------------------
-# Data split
+# Pipelines
 # ----------------------------------------------------------------------------
-def split_data(df: pd.DataFrame) -> dict:
-    """Stratified 60% train / 20% validation / 20% test split."""
-    leaked = set(MODEL_FEATURES) & set(EXCLUDED_FROM_MODELS)
-    assert not leaked, f"Leaky columns used as predictors: {leaked}"
-
-    X, y = df[MODEL_FEATURES], df[TARGET_BINARY]
-    X_train, X_rest, y_train, y_rest = train_test_split(
-        X, y, test_size=0.40, stratify=y, random_state=RANDOM_STATE)
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_rest, y_rest, test_size=0.50, stratify=y_rest, random_state=RANDOM_STATE)
-    return dict(X_train=X_train, y_train=y_train, X_val=X_val, y_val=y_val,
-                X_test=X_test, y_test=y_test)
+LR_MODELS = {  # name: (label, Cs from the notebook grid)
+    "lasso_logit": ("Lasso (L1)", [0.01, 0.1, 1.0, 3.0, 10.0]),
+    "ridge_logit": ("Ridge (L2)", [0.01, 0.1, 1.0, 3.0, 10.0, 30.0]),
+    "standard_logit": ("Standard (unpenalized, C = 1e6)", [1e6]),
+}
+FEATURE_SET_LABELS = {"film_plus_festival": "Film + festival (88 features)",
+                      "film_only": "Film only (48 features)"}
+CHOSEN_LR = {"feature_set": "film_plus_festival", "model": "lasso_logit", "C": 1.0}
+CHOSEN_KNN = {"k": 5, "metric": "euclidean", "weights": "uniform"}
+KNN_K_GRID = [1, 5, 15, 31, 61, 121]
 
 
-def split_summary(splits: dict) -> pd.DataFrame:
-    rows = []
-    for name in ["train", "val", "test"]:
-        y = splits[f"y_{name}"]
-        rows.append({"Split": {"train": "Training (60%)", "val": "Validation (20%)",
-                               "test": "Test (20%, held out)"}[name],
-                     "Films": len(y), "Released": int(y.sum()),
-                     "Release rate": y.mean()})
-    return pd.DataFrame(rows)
-
-
-# ----------------------------------------------------------------------------
-# Preprocessing + pipelines
-# ----------------------------------------------------------------------------
-def build_preprocessor() -> ColumnTransformer:
-    """Median-impute + scale numbers; most-frequent-impute + one-hot categories."""
-    numeric = Pipeline([
-        ("impute", SimpleImputer(strategy="median")),
-        ("scale", StandardScaler()),
-    ])
-    categorical = Pipeline([
-        ("impute", SimpleImputer(strategy="most_frequent")),
-        ("onehot", OneHotEncoder(handle_unknown="infrequent_if_exist",
-                                 min_frequency=MIN_CATEGORY_COUNT,
-                                 sparse_output=False)),
-    ])
-    return ColumnTransformer([
-        ("num", numeric, NUMERIC_FEATURES),
-        ("cat", categorical, CATEGORICAL_FEATURES),
-    ])
-
-
-def _sklearn_version():
+def _new_sklearn():
     major, minor = sklearn.__version__.split(".")[:2]
-    return int(major), int(re.sub(r"\D", "", minor) or 0)
+    return (int(major), int(re.sub(r"\D", "", minor) or 0)) >= (1, 8)
 
 
-PENALTY_CHOICES = ["None (unpenalized)", "L2 (Ridge)", "L1 (Lasso)"]
+def make_logistic(model, C):
+    if model == "lasso_logit":
+        kw = dict(solver="saga", max_iter=4000)
+        kw.update(dict(l1_ratio=1) if _new_sklearn() else dict(penalty="l1"))
+    else:
+        kw = dict(solver="lbfgs", max_iter=2000)
+        kw.update(dict(l1_ratio=0) if _new_sklearn() else dict(penalty="l2"))
+    return LogisticRegression(C=C, random_state=LR_SEED, **kw)
 
 
-def make_logistic(penalty_choice: str, C: float) -> LogisticRegression:
-    """LogisticRegression with balanced class weights.
-
-    scikit-learn 1.8 replaced the `penalty=` argument with `l1_ratio=`/`C=`,
-    so we pick the right spelling for the installed version.
-    """
-    common = dict(class_weight="balanced", max_iter=3000, random_state=RANDOM_STATE)
-    new_api = _sklearn_version() >= (1, 8)
-    if penalty_choice.startswith("None"):
-        return LogisticRegression(C=np.inf, **common) if new_api else \
-            LogisticRegression(penalty=None, **common)
-    if penalty_choice.startswith("L2"):
-        return LogisticRegression(C=C, l1_ratio=0, **common) if new_api else \
-            LogisticRegression(penalty="l2", C=C, **common)
-    return LogisticRegression(C=C, l1_ratio=1, solver="liblinear", **common) if new_api else \
-        LogisticRegression(penalty="l1", C=C, solver="liblinear", **common)
+def lr_pipeline(features, model, C):
+    num = [c for c in LR_NUMERIC if c in features]
+    other = [c for c in features if c not in num]
+    pre = ColumnTransformer([
+        ("num", Pipeline([("imputer", SimpleImputer(strategy="median")),
+                          ("scaler", StandardScaler())]), num),
+        ("bin", Pipeline([("imputer", SimpleImputer(strategy="most_frequent"))]), other),
+    ], remainder="drop", sparse_threshold=0.0)
+    return Pipeline([("pre", pre), ("clf", make_logistic(model, C))])
 
 
-def fit_logistic(splits: dict, penalty_choice: str, C: float) -> Pipeline:
-    pipe = Pipeline([("preprocess", build_preprocessor()),
-                     ("model", make_logistic(penalty_choice, C))])
-    return pipe.fit(splits["X_train"], splits["y_train"])
+def knn_pipeline(k, metric, weights):
+    return Pipeline([("scaler", StandardScaler()),
+                     ("knn", KNeighborsClassifier(n_neighbors=k, metric=metric, weights=weights,
+                                                  n_jobs=-1))])
 
 
-def fit_knn(splits: dict, k: int, metric: str, weights: str) -> Pipeline:
-    pipe = Pipeline([
-        ("preprocess", build_preprocessor()),
-        ("model", KNeighborsClassifier(n_neighbors=k, metric=metric,
-                                       weights=weights, n_jobs=-1)),
-    ])
-    return pipe.fit(splits["X_train"], splits["y_train"])
+def best_f1_threshold(y_true, proba):
+    grid = np.linspace(0.05, 0.95, 181)
+    f1s = [f1_score(y_true, (proba >= t).astype(int), zero_division=0) for t in grid]
+    return float(grid[int(np.argmax(f1s))])
 
 
 # ----------------------------------------------------------------------------
 # Metrics
 # ----------------------------------------------------------------------------
-METRIC_NAMES = ["Balanced accuracy", "Precision", "Recall", "F1", "ROC AUC", "Log loss"]
+METRIC_NAMES = ["Balanced accuracy", "Precision", "Recall", "F1", "ROC AUC", "PR AUC", "Log loss"]
 LOWER_IS_BETTER = {"Log loss"}
+THRESHOLD_FREE = {"ROC AUC", "PR AUC", "Log loss"}
 
 
-def ranking_metrics(y_true, proba) -> dict:
+def ranking_metrics(y_true, proba):
     """Metrics that depend only on the probabilities (NOT on the threshold)."""
     return {"ROC AUC": roc_auc_score(y_true, proba),
+            "PR AUC": average_precision_score(y_true, proba),
             "Log loss": log_loss(y_true, np.clip(proba, 1e-15, 1 - 1e-15), labels=[0, 1])}
 
 
-def threshold_metrics(y_true, proba, threshold: float) -> dict:
-    """Metrics that change when the decision threshold moves."""
+def threshold_metrics(y_true, proba, threshold):
     pred = (np.asarray(proba) >= threshold).astype(int)
     return {
+        "Accuracy": float((pred == np.asarray(y_true)).mean()),
         "Balanced accuracy": balanced_accuracy_score(y_true, pred),
         "Precision": precision_score(y_true, pred, zero_division=0),
         "Recall": recall_score(y_true, pred, zero_division=0),
@@ -148,75 +188,33 @@ def threshold_metrics(y_true, proba, threshold: float) -> dict:
     }
 
 
-def all_metrics(y_true, proba, threshold: float) -> dict:
+def all_metrics(y_true, proba, threshold):
     return {**threshold_metrics(y_true, proba, threshold), **ranking_metrics(y_true, proba)}
 
 
-def threshold_sweep(y_true, proba, thresholds) -> pd.DataFrame:
-    """Re-score the SAME probabilities at many thresholds (no retraining)."""
+def threshold_sweep(y_true, proba, thresholds):
     rows = []
     for t in thresholds:
         m = threshold_metrics(y_true, proba, t)
-        rows.append({"Threshold": t, **{k: m[k] for k in
-                     ["Balanced accuracy", "Precision", "Recall", "F1"]}})
+        rows.append({"Threshold": t, **{k: m[k] for k in ["Balanced accuracy", "Precision", "Recall", "F1"]}})
+    return pd.DataFrame(rows)
+
+
+def split_summary(df, index_by_split, labels):
+    rows = []
+    for name, idx in index_by_split.items():
+        y = df.loc[idx, TARGET_BINARY]
+        rows.append({"Split": labels[name], "Films": len(y), "Released within 2 yrs": int(y.sum()),
+                     "Release rate": y.mean()})
     return pd.DataFrame(rows)
 
 
 # ----------------------------------------------------------------------------
-# Logistic regression coefficients
+# Coefficient names
 # ----------------------------------------------------------------------------
-def _pretty_feature_name(raw: str) -> str:
+def pretty_feature(raw):
     name = raw.split("__", 1)[1] if "__" in raw else raw
-    for col in CATEGORICAL_FEATURES:
-        if name.startswith(col + "_"):
-            level = name[len(col) + 1:]
-            level = "(rare categories pooled)" if level == "infrequent_sklearn" else level
-            return f"{col} = {level}"
+    for prefix, label in [("genre_", "Genre: "), ("fest_", "Festival: "), ("origin_", "Origin: ")]:
+        if name.startswith(prefix):
+            return label + name[len(prefix):]
     return name
-
-
-def logistic_coefficients(pipe: Pipeline) -> pd.DataFrame:
-    names = pipe.named_steps["preprocess"].get_feature_names_out()
-    coefs = pipe.named_steps["model"].coef_.ravel()
-    out = pd.DataFrame({"feature": [_pretty_feature_name(n) for n in names],
-                        "coefficient": coefs})
-    out["odds_ratio"] = np.exp(out["coefficient"])
-    out["abs_coef"] = out["coefficient"].abs()
-    return out.sort_values("abs_coef", ascending=False).reset_index(drop=True)
-
-
-# ----------------------------------------------------------------------------
-# KNN: probabilities for many K values from ONE neighbour search
-# ----------------------------------------------------------------------------
-KNN_K_GRID = [1, 3, 5, 7, 9, 11, 15, 21, 31, 41, 51, 75, 101]
-
-
-def knn_probabilities_by_k(splits: dict, ks, metric: str, weights: str) -> dict:
-    """Return {K: P(Released) for each validation film}.
-
-    The preprocessor is fitted on training data only. We search for the
-    largest K's neighbours once, then read off the first K for each smaller K
-    (identical to what scikit-learn would produce, but much faster).
-    """
-    prep = build_preprocessor().fit(splits["X_train"])
-    X_tr, X_va = prep.transform(splits["X_train"]), prep.transform(splits["X_val"])
-    y_tr = splits["y_train"].to_numpy()
-
-    k_max = max(ks)
-    nn = KNeighborsClassifier(n_neighbors=k_max, metric=metric, n_jobs=-1).fit(X_tr, y_tr)
-    dist, idx = nn.kneighbors(X_va, n_neighbors=k_max)
-    labels = y_tr[idx]
-
-    result = {}
-    for k in ks:
-        lab, d = labels[:, :k], dist[:, :k]
-        if weights == "uniform":
-            result[k] = lab.mean(axis=1)
-        else:  # distance-weighted; exact matches (distance 0) dominate, as in sklearn
-            zero = d == 0
-            with np.errstate(divide="ignore"):
-                w = 1.0 / d
-            rows = zero.any(axis=1)
-            w[rows] = zero[rows].astype(float)
-            result[k] = (w * lab).sum(axis=1) / w.sum(axis=1)
-    return result
