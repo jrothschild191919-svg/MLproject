@@ -17,6 +17,8 @@ comp_ml_project/
 
 ## Run the dashboard
 
+**Live app:** https://reel-deal-film-ml.streamlit.app (see [`dashboard/DEPLOYED_LINK.md`](dashboard/DEPLOYED_LINK.md))
+
 If you already have the repo, update it and start the dashboard:
 
 ```bash
