@@ -1,7 +1,7 @@
 streamlit>=1.40
 pandas>=2.0
 numpy>=1.26
-scikit-learn==1.7.1  # must match the version that built data/models (see scripts/build_models.py)
+scikit-learn==1.7.2  # 1.7.x loads data/models unchanged; 1.7.2 has wheels for Python 3.10-3.14
 plotly>=5.20
 jinja2>=3.1
 joblib>=1.3
