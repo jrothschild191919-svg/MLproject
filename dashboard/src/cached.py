@@ -5,6 +5,8 @@ which re-runs the notebook's full tuning grid; saga-lasso fits take about a minu
 too slow to do live). KNN fits in about a second, so it is fitted live and cached.
 Arguments starting with an underscore are not hashed by Streamlit.
 """
+import warnings
+
 import joblib
 import pandas as pd
 import streamlit as st
@@ -12,6 +14,12 @@ import streamlit as st
 from .config import MODEL_DIR, TARGET_BINARY
 from .data import load_data, load_path_data
 from .modeling import knn_features, knn_pipeline, knn_split_index, lr_split_index
+
+try:  # models were saved with scikit-learn 1.7.1; 1.7.x loads them identically
+    from sklearn.exceptions import InconsistentVersionWarning
+    warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
+except ImportError:
+    pass
 
 
 class MissingModels(RuntimeError):
